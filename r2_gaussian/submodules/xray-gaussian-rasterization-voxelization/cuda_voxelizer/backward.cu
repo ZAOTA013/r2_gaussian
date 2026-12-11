@@ -240,7 +240,38 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
 
 }
+// Block-wide sum of `val` over all threads of `block`; the total is valid
+// on thread 0 only.  Every thread of the block must call this together.
+// (Duplicated from cuda_rasterizer/backward.cu; cg::reduce rejects
+// thread_block groups in CUDA 11.x.)
+__device__ __forceinline__ float blockReduceSum(
+	const float val, const unsigned int tid, float* smem_partials)
+{
+	constexpr int NUM_WARPS = BLOCK3D_SIZE / 32;  // 8*8*8 = 512 threads -> 16 warps
+	float v = val;
+	v += __shfl_down_sync(0xffffffffu, v, 16);
+	v += __shfl_down_sync(0xffffffffu, v, 8);
+	v += __shfl_down_sync(0xffffffffu, v, 4);
+	v += __shfl_down_sync(0xffffffffu, v, 2);
+	v += __shfl_down_sync(0xffffffffu, v, 1);
 
+	if ((tid & 31u) == 0u)
+		smem_partials[tid >> 5] = v;
+	__syncthreads();
+
+	float result = 0.0f;
+	if (tid < 32u)
+	{
+		const float partial = (tid < NUM_WARPS) ? smem_partials[tid] : 0.0f;
+		result = partial;
+		result += __shfl_down_sync(0xffffffffu, result, 16);
+		result += __shfl_down_sync(0xffffffffu, result, 8);
+		result += __shfl_down_sync(0xffffffffu, result, 4);
+		result += __shfl_down_sync(0xffffffffu, result, 2);
+		result += __shfl_down_sync(0xffffffffu, result, 1);
+	}
+	return result;
+}
 // Backward version of the rendering procedure.
 template <uint32_t C>
 __global__ void __launch_bounds__(BLOCK3D_X * BLOCK3D_Y * BLOCK3D_Z)
@@ -296,6 +327,7 @@ renderCUDA(
 	__shared__ float collected_conic_f[BLOCK3D_SIZE];
 	__shared__ float collected_o[BLOCK3D_SIZE];
 	__shared__ float collected_power[BLOCK3D_SIZE];
+	__shared__ float grad_scratch[16];  // 16 warps -> 16 partials
 
 	// We start from the back. The ID of the last contributing
 	// Gaussian is known from each pixel from the forward.
@@ -306,7 +338,9 @@ renderCUDA(
 	if (inside)
 		for (int i = 0; i < C; i++)
 			dL_dpixel[i] = dL_dpixels[i *  nVoxel_x * nVoxel_y * nVoxel_z + voxel_id];
-	
+	else
+		for (int i = 0; i < C; i++)
+			dL_dpixel[i] = 0.0f;
 	// Gradient of pixel coordinate w.r.t. normalized 
 	// screen-space viewport corrdinates (-1 to 1)
 	const float ddelx_dx = dVoxel_x;
@@ -338,13 +372,12 @@ renderCUDA(
 		block.sync();
 
 		// Iterate over Gaussians
-		for (int j = 0; !done && j < min(BLOCK3D_SIZE, toDo); j++)
+		for (int j = 0;j < min(BLOCK3D_SIZE, toDo); j++)
 		{
 			// Keep track of current Gaussian ID. Skip, if this one
 			// is behind the last contributor for this pixel.
 			contributor--;
-			if (contributor >= last_contributor)
-				continue;
+			bool active = !done && (contributor < last_contributor);
 
 			// Compute blending values, as before.
 
@@ -365,44 +398,48 @@ renderCUDA(
 				2.0f * conic_c * d.x * d.z + 2.0f * conic_e * d.y * d.z;
 
 			if (q < 0.0f)
-				continue;
+				active=false;
 
 			float G;
 			float dG_dq;
 			float dG_dp = 0.0f;
-			if (kernel_kind == 1)
+			if (active)
 			{
-				const float sqrt3 = 1.7320508075688772f;
-				const float e = expf(-sqrt3 * sqrtf(q));
-				G = (1.0f + sqrt3 * sqrtf(q)) * e;
-				dG_dq = -1.5f * e;
-			}
-			else if (powers != nullptr)
-			{
-				const float q_safe = fmaxf(q, 1.0e-12f);
-				const float q_power = q == 0.0f ? 0.0f : powf(q_safe, 0.5f * p);
-				float mass_normalization;
-				float d_log_mass_normalization_dp;
-				generalizedGaussianMassNormalizationGrad(
-					p, mass_normalization, d_log_mass_normalization_dp);
-				G = mass_normalization * expf(-0.5f * q_power);
-				dG_dq = q == 0.0f
-					? (p <= 2.00001f ? -0.5f * G : 0.0f)
-					: -0.25f * p * G * powf(q_safe, 0.5f * p - 1.0f);
-				dG_dp = G * (d_log_mass_normalization_dp
-					- 0.25f * q_power * logf(q_safe));
-			}
-			else
-			{
-				G = expf(-0.5f * q);
-				dG_dq = -0.5f * G;
-			}
+				if (kernel_kind == 1)
+				{
+					const float sqrt3 = 1.7320508075688772f;
+					const float e = expf(-sqrt3 * sqrtf(q));
+					G = (1.0f + sqrt3 * sqrtf(q)) * e;
+					dG_dq = -1.5f * e;
+				}
 
-			// float alpha = min(1.0f, opa * G);
-			float alpha = opa * G;
-			if (alpha < 0.000001f)
-				continue;
-			
+
+				else if (powers != nullptr)
+				{
+					const float q_safe = fmaxf(q, 1.0e-12f);
+					const float q_power = q == 0.0f ? 0.0f : powf(q_safe, 0.5f * p);
+					float mass_normalization;
+					float d_log_mass_normalization_dp;
+					generalizedGaussianMassNormalizationGrad(
+						p, mass_normalization, d_log_mass_normalization_dp);
+					G = mass_normalization * expf(-0.5f * q_power);
+					dG_dq = q == 0.0f
+						? (p <= 2.00001f ? -0.5f * G : 0.0f)
+						: -0.25f * p * G * powf(q_safe, 0.5f * p - 1.0f);
+					dG_dp = G * (d_log_mass_normalization_dp
+						- 0.25f * q_power * logf(q_safe));
+				}
+				else
+				{
+					G = expf(-0.5f * q);
+					dG_dq = -0.5f * G;
+				}
+
+				// float alpha = min(1.0f, opa * G);
+				const float alpha = opa * G;
+				if (alpha < 0.000001f)
+					active = false;
+			}
 			// Propagate gradients to per-Gaussian colors and keep
 			// gradients w.r.t. alpha (blending factor for a Gaussian/pixel
 			// pair).
@@ -424,20 +461,52 @@ renderCUDA(
 			const float dG_ddelz = 2.0f * dG_dq *
 				(conic_c * d.x + conic_e * d.y + conic_f * d.z);
 
-			atomicAdd(&dL_dmean3D_norm[global_id].x, dL_dG * dG_ddelx * ddelx_dx); // ddelx_dx is used to compensate ndc2pix
-			atomicAdd(&dL_dmean3D_norm[global_id].y, dL_dG * dG_ddely * ddely_dy); // ddelx_dx is used to compensate ndc2pix
-			atomicAdd(&dL_dmean3D_norm[global_id].z, dL_dG * dG_ddelz * ddelz_dz); // ddelx_dx is used to compensate ndc2pix
+			// The 11 per-Gaussian gradient contributions of this thread.
+// Inactive threads contribute zero.  Every thread of the block
+// processes the SAME Gaussian at position j, so the block-wide
+// sum is committed with one atomicAdd per component per Gaussian.
+			float g0 = active ? dL_dG * dG_ddelx * ddelx_dx : 0.0f;
+			float g1 = active ? dL_dG * dG_ddely * ddely_dy : 0.0f;
+			float g2 = active ? dL_dG * dG_ddelz * ddelz_dz : 0.0f;
+			float g3 = active ? dG_dq * d.x * d.x * dL_dG : 0.0f;
+			float g4 = active ? 2.0f * dG_dq * d.x * d.y * dL_dG : 0.0f;
+			float g5 = active ? 2.0f * dG_dq * d.x * d.z * dL_dG : 0.0f;
+			float g6 = active ? dG_dq * d.y * d.y * dL_dG : 0.0f;
+			float g7 = active ? 2.0f * dG_dq * d.y * d.z * dL_dG : 0.0f;
+			float g8 = active ? dG_dq * d.z * d.z * dL_dG : 0.0f;
+			float g9 = active ? G * dL_dalpha : 0.0f;
+			float g10 = active && powers != nullptr && kernel_kind == 0
+				? opa * dG_dp * dL_dalpha : 0.0f;
 
-			atomicAdd(&dL_dconic3D[global_id * 6 + 0], dG_dq * d.x * d.x * dL_dG);  // conic_a
-			atomicAdd(&dL_dconic3D[global_id * 6 + 1], 2.0f * dG_dq * d.x * d.y * dL_dG);  // conic_b
-			atomicAdd(&dL_dconic3D[global_id * 6 + 2], 2.0f * dG_dq * d.x * d.z * dL_dG);  // conic_c
-			atomicAdd(&dL_dconic3D[global_id * 6 + 3], dG_dq * d.y * d.y * dL_dG);  // conic_d
-			atomicAdd(&dL_dconic3D[global_id * 6 + 4], 2.0f * dG_dq * d.y * d.z * dL_dG);  // conic_e
-			atomicAdd(&dL_dconic3D[global_id * 6 + 5], dG_dq * d.z * d.z * dL_dG);  // conic_f
+			const unsigned int tid = block.thread_rank();
+			g0 = blockReduceSum(g0, tid, grad_scratch);
+			g1 = blockReduceSum(g1, tid, grad_scratch);
+			g2 = blockReduceSum(g2, tid, grad_scratch);
+			g3 = blockReduceSum(g3, tid, grad_scratch);
+			g4 = blockReduceSum(g4, tid, grad_scratch);
+			g5 = blockReduceSum(g5, tid, grad_scratch);
+			g6 = blockReduceSum(g6, tid, grad_scratch);
+			g7 = blockReduceSum(g7, tid, grad_scratch);
+			g8 = blockReduceSum(g8, tid, grad_scratch);
+			g9 = blockReduceSum(g9, tid, grad_scratch);
+			g10 = blockReduceSum(g10, tid, grad_scratch);
 
-			atomicAdd(&dL_dopacity[global_id], G * dL_dalpha);
-			if (powers != nullptr && kernel_kind == 0)
-				atomicAdd(&dL_dpower[global_id], opa * dG_dp * dL_dalpha);
+			// A single thread commits the block's partial sums.
+			if (tid == 0)
+			{
+				atomicAdd(&dL_dmean3D_norm[global_id].x, g0);
+				atomicAdd(&dL_dmean3D_norm[global_id].y, g1);
+				atomicAdd(&dL_dmean3D_norm[global_id].z, g2);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 0], g3);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 1], g4);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 2], g5);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 3], g6);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 4], g7);
+				atomicAdd(&dL_dconic3D[global_id * 6 + 5], g8);
+				atomicAdd(&dL_dopacity[global_id], g9);
+				if (powers != nullptr && kernel_kind == 0)
+					atomicAdd(&(dL_dpower[global_id]), g10);
+			}
 		}
 	}
 	
